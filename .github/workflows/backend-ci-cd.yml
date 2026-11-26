@@ -1,0 +1,166 @@
+name: Backend CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "k8s/**"
+      - ".github/workflows/backend-ci-cd.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "k8s/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  EKS_CLUSTER_NAME: starttech-cluster
+  ECR_REPOSITORY: starttech-backend-api
+
+jobs:
+  test:
+    name: Go tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: go test ./...
+
+  build-scan-deploy:
+    name: Build, scan, push and deploy to EKS
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute image tag from git SHA
+        id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t "${ECR_REPOSITORY}:${{ steps.meta.outputs.tag }}" \
+            backend
+
+      # trivy-action v0.35.0 is pinned by commit SHA; it is the release that was not
+      # affected by the March 2026 trivy-action tag compromise.
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          vuln-type: os,library
+
+      - name: Configure AWS credentials
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag and push image to ECR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: push
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${{ steps.meta.outputs.tag }}"
+          docker tag "${ECR_REPOSITORY}:${{ steps.meta.outputs.tag }}" "$IMAGE"
+          docker push "$IMAGE"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Update Kubernetes manifest with the new image tag
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          sed -i -E "s#^([[:space:]]*image:[[:space:]]*).*${ECR_REPOSITORY}:.*#\1${{ steps.push.outputs.image }}#" k8s/deployment.yaml
+          grep -n "image:" k8s/deployment.yaml
+
+      - name: Connect to EKS
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: aws eks update-kubeconfig --name "${EKS_CLUSTER_NAME}" --region "${AWS_REGION}"
+
+      - name: Apply runtime configuration (ConfigMap and Secret)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
+        run: |
+          REDIS_HOST=$(aws elasticache describe-cache-clusters --cache-cluster-id starttech-redis \
+            --show-cache-node-info --query "CacheClusters[0].CacheNodes[0].Endpoint.Address" --output text)
+          DOMAIN=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?Comment=='starttech-distribution'].DomainName | [0]" --output text)
+          kubectl create configmap backend-config \
+            --from-literal=REDIS_HOST="${REDIS_HOST}" \
+            --from-literal=REDIS_PORT="6379" \
+            --from-literal=ALLOWED_ORIGINS="https://${DOMAIN}" \
+            --from-literal=COOKIE_DOMAINS="${DOMAIN}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          if [ -n "${MONGO_URI}" ]; then
+            JWT="${JWT_SECRET_KEY}"
+            if [ -z "${JWT}" ]; then
+              JWT=$(kubectl get secret backend-secrets -o jsonpath='{.data.JWT_SECRET_KEY}' 2>/dev/null | base64 -d || true)
+              [ -n "${JWT}" ] || JWT=$(openssl rand -hex 32)
+            fi
+            kubectl create secret generic backend-secrets \
+              --from-literal=MONGO_URI="${MONGO_URI}" \
+              --from-literal=JWT_SECRET_KEY="${JWT}" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          else
+            kubectl get secret backend-secrets >/dev/null
+          fi
+
+      - name: Deploy manifests (kubectl apply)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: kubectl apply -f k8s/
+
+      - name: Verify rollout
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: kubectl rollout status deployment/backend-api --timeout=300s
+
+      - name: Roll back on failure
+        if: failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.push.outcome == 'success'
+        run: |
+          kubectl rollout undo deployment/backend-api || true
+          kubectl rollout status deployment/backend-api --timeout=300s || true
+
+      - name: Point CloudFront ALB-Backend origin at the ingress ALB
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: ./scripts/deploy-backend.sh sync-origin
+
+      - name: End to end health check
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          ONLY_API: "1"
+        run: ./scripts/health-check.sh

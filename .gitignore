@@ -1,0 +1,14 @@
+# Dependencies and build output
+node_modules/
+frontend/dist/
+backend/bin/
+backend/backend-api
+
+# Local environment files
+.env
+*.local
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store

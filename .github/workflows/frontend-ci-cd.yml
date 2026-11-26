@@ -1,0 +1,110 @@
+name: Frontend CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-ci-cd.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "frontend/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: eu-west-1
+  NODE_VERSION: "22"
+
+jobs:
+  build-and-deploy:
+    name: Build, scan and deploy the React frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Security scan (npm audit)
+        run: |
+          npm audit --audit-level=critical || true
+          npm audit --omit=dev --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build static site
+        run: npm run build
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7
+
+      - name: Configure AWS credentials
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve S3 bucket and CloudFront distribution
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: targets
+        env:
+          CONFIGURED_BUCKET: ${{ vars.S3_BUCKET }}
+          CONFIGURED_DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          BUCKET="${CONFIGURED_BUCKET:-$(aws s3api list-buckets --query "Buckets[?contains(Name, 'starttech-frontend-bucket')].Name | [0]" --output text)}"
+          DIST="${CONFIGURED_DISTRIBUTION:-$(aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='starttech-distribution'].Id | [0]" --output text)}"
+          test -n "$BUCKET" && test "$BUCKET" != "None"
+          test -n "$DIST" && test "$DIST" != "None"
+          echo "bucket=${BUCKET}" >> "$GITHUB_OUTPUT"
+          echo "distribution_id=${DIST}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build to S3 (aws s3 sync)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          aws s3 sync dist "s3://${{ steps.targets.outputs.bucket }}" --delete \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp dist/index.html "s3://${{ steps.targets.outputs.bucket }}/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" --content-type "text/html"
+
+      - name: Invalidate CloudFront cache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ steps.targets.outputs.distribution_id }}" \
+            --paths "/*"
+
+      - name: Smoke test
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: .
+        run: |
+          DOMAIN=$(aws cloudfront get-distribution --id "${{ steps.targets.outputs.distribution_id }}" --query "Distribution.DomainName" --output text)
+          curl -sf -o /dev/null "https://${DOMAIN}/" && echo "Frontend reachable at https://${DOMAIN}"
+          echo "Frontend URL: https://${DOMAIN}" >> "$GITHUB_STEP_SUMMARY"
