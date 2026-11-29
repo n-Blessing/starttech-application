@@ -30,7 +30,7 @@ spec:
       containers:
         - name: backend-api
           # The CI pipeline rewrites this line with the ECR registry and the git SHA tag.
-          image: ACCOUNT_ID.dkr.ecr.eu-west-1.amazonaws.com/starttech-backend-api:latest
+          image: 659791935803.dkr.ecr.eu-west-1.amazonaws.com/starttech-backend-api:latest
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
